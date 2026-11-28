@@ -314,6 +314,12 @@ uint Count( Luxel luxel, bool bSurface )
 	uint nKept = 0;
 	uint nSeen = 0;
 
+	for ( uint i = 0; i < MAX_SEEN; i++ )
+	{
+		nLights[i] = 0;
+		flGiven[i] = 0.0;
+	}
+
 	for ( int l = 0; l < g_nLightCount; l++ )
 	{
 		float3 vToLight;
