@@ -11,9 +11,10 @@ Mode( Default );
 #include "sbox/classes/bvh.slangh"
 #include "sbox/classes/binned_light.slangh"
 
-// 0 traces a pass and 2 prepares the luxels for it. The rest write what's traced so far into the textures the scene is lit from:
-// 1 the lightmap's, 3 a probe volume's and 4 the fog's
-DynamicCombo( D_STAGE, 0..4, Sys( ALL ) );
+// 0 traces a pass. 2 prepares the luxels for it and counts the luxels each pair of lights shares, and once the lights
+// have their channels from that, 5 gives each luxel its lights. The rest write what's traced so far into the textures
+// the scene is lit from: 1 the lightmap's, 3 a probe volume's and 4 the fog's
+DynamicCombo( D_STAGE, 0..5, Sys( ALL ) );
 
 struct Luxel
 {
@@ -70,6 +71,10 @@ RWStructuredBuffer<float4> OutBounces < Attribute( "OutBounces" ); >;
 int g_nBounces < Attribute( "Bounces" ); >;
 
 RWStructuredBuffer<float4> OutSpread < Attribute( "OutSpread" ); >;		// Each sample's strengths squared, for how noisy its shadows are
+
+// How much of the scene each pair of lights lights together: a row for each light, the pair in the lower numbered
+// light's. A light with itself is how much it lights at all
+RWStructuredBuffer<uint> OutShared < Attribute( "OutShared" ); >;
 
 // Surfaces nearer than this occlude a luxel, 0 for none
 float g_flOcclusionDistance < Attribute( "OcclusionDistance" ); >;
@@ -285,7 +290,83 @@ bool Open( float3 vOrigin, float3 vNormal, float3 vOffset )
 	return flOffset > 1e-4 && !Bvh::Occluded( vOrigin, vOffset / flOffset, flOffset + RAY_BIAS ) && Bvh::Occluded( vOrigin + vOffset, -vNormal, RAY_BIAS * 4.0 );
 }
 
-// Once before tracing, what stays the same every pass: where a luxel is, where in it it can be lit from and its lights
+// What a light gives a luxel with nothing in the way, as bright as it looks
+float Gives( uint nLight, float flStrength, float flFacing )
+{
+	return flStrength * flFacing * dot( Lights[nLight].Color, float3( 0.2126, 0.7152, 0.0722 ) );
+}
+
+// The most lights a luxel counts, its brightest
+#define MAX_SEEN 16
+
+// A luxel adds up to this to OutShared for each pair of lights it sees: the root of what the dimmer gives it, as
+// the eye would miss it. With every luxel there can be adding the most, it still fits 32 bits
+#define SHARED_SCALE 127.0
+
+// The lights that reach a luxel in plain sight, each pair of them added to OutShared. Returns how many there are.
+// A probe has no surface for a light to be behind
+#if D_STAGE == 2
+uint Count( Luxel luxel, bool bSurface )
+{
+	const float3 vOrigin = bSurface ? luxel.Position + luxel.Normal * RAY_BIAS : luxel.Position;
+	uint nLights[MAX_SEEN];
+	float flGiven[MAX_SEEN];
+	uint nKept = 0;
+	uint nSeen = 0;
+
+	for ( int l = 0; l < g_nLightCount; l++ )
+	{
+		float3 vToLight;
+		float flDistance;
+		const float flStrength = Attenuation( l, vOrigin, vToLight, flDistance );
+		const float flGives = Gives( l, flStrength, bSurface ? dot( luxel.Normal, vToLight ) : 1.0 );
+		if ( flStrength <= 0.0 || flGives <= 0.0 )
+			continue;
+
+		const bool bSun = Lights[l].Type == LightType::LightTypeDirectional;
+		if ( BakeLights[l].NoShadows == 0u && Bvh::Occluded( vOrigin, vToLight, bSun ? 1e30 : flDistance - RAY_BIAS ) )
+			continue;
+
+		nSeen++;
+
+		// Past what it keeps, in place of its dimmest
+		uint nSlot = nKept;
+		if ( nKept == MAX_SEEN )
+		{
+			nSlot = 0;
+			for ( uint k = 1; k < MAX_SEEN; k++ )
+			{
+				if ( flGiven[k] < flGiven[nSlot] )
+					nSlot = k;
+			}
+
+			if ( flGiven[nSlot] >= flGives )
+				continue;
+		}
+		else
+		{
+			nKept++;
+		}
+
+		nLights[nSlot] = l;
+		flGiven[nSlot] = flGives;
+	}
+
+	for ( uint a = 0; a < nKept; a++ )
+	{
+		for ( uint b = a; b < nKept; b++ )
+		{
+			const float flDimmer = min( flGiven[a], flGiven[b] );
+			const uint nShared = max( 1u, (uint)( sqrt( flDimmer / ( 1.0 + flDimmer ) ) * SHARED_SCALE + 0.5 ) );
+			InterlockedAdd( OutShared[min( nLights[a], nLights[b] ) * (uint)g_nLightCount + max( nLights[a], nLights[b] )], nShared );
+		}
+	}
+
+	return nSeen;
+}
+#endif
+
+// Once before tracing, what stays the same every pass: where a luxel is and where in it it can be lit from
 #if D_STAGE == 2
 void Prepare( uint nLuxel, bool bSurface )
 {
@@ -333,22 +414,110 @@ void Prepare( uint nLuxel, bool bSurface )
 	Luxels[nLuxel].Position = luxel.Position;
 	Luxels[nLuxel].Open = nOpen;
 
-	// A light keeps its channel wherever it reaches, shadowed or not, so neighbouring luxels' strengths can be filtered
+	// How many lights it sees, for the baker to read before the luxel is given its own. A probe's six luxels are in
+	// one place, so the first counts for them all
+	uint nSurfaces, nStride;
+	Froms.GetDimensions( nSurfaces, nStride );
+	OutIndices[nLuxel] = bSurface || ( nLuxel - nSurfaces ) % 6u == 0u ? Count( luxel, bSurface ) : 0u;
+}
+#endif
+
+#if D_STAGE == 5
+// Whether a light shows in a luxel or the ones its strength is filtered with: from its middle and a luxel each way
+// that's open, to the light's middle, and from its middle to the light's edges, where a soft shadow starts
+bool SeenNear( uint nLight, Luxel luxel, float3 vToLight, float flDistance, bool bSurface )
+{
+	if ( BakeLights[nLight].NoShadows != 0u )
+		return true;
+
+	const BinnedLight light = Lights[nLight];
+	const bool bSun = light.Type == LightType::LightTypeDirectional;
+	const float3 vOrigin = bSurface ? luxel.Position + luxel.Normal * RAY_BIAS : luxel.Position;
+	const float3 vTangent = normalize( cross( vToLight, abs( vToLight.z ) < 0.9 ? float3( 0.0, 0.0, 1.0 ) : float3( 1.0, 0.0, 0.0 ) ) );
+	const float3 vBitangent = cross( vToLight, vTangent );
+
+	for ( uint n = 0; n < 9; n++ )
+	{
+		float3 vFrom = vOrigin;
+		float3 vAcross = float3( 0.0, 0.0, 0.0 );
+
+		if ( n >= 5 )
+		{
+			vAcross = ( n & 2 ? vBitangent : vTangent ) * ( n & 1 ? -1.0 : 1.0 );
+		}
+		else if ( n > 0 )
+		{
+			// Across, back across, down and back down, each in the two quarters of the luxel on that side
+			const uint nSide = n - 1;
+			const uint nQuarters = nSide == 0 ? 5u : nSide == 1 ? 10u : nSide == 2 ? 3u : 12u;
+			if ( !bSurface || ( luxel.Open & nQuarters ) == 0u )
+				continue;
+
+			vFrom += ( nSide & 2 ? luxel.Dv : luxel.Du ) * ( nSide & 1 ? -1.0 : 1.0 );
+		}
+
+		if ( bSun )
+		{
+			if ( !Bvh::Occluded( vFrom, normalize( vToLight + vAcross * BakeLights[nLight].SunSize ), 1e30 ) )
+				return true;
+
+			continue;
+		}
+
+		const float3 vRay = vOrigin + vToLight * flDistance + vAcross * max( light.ShapeSize.x, 1.0 ) - vFrom;
+		const float flLength = length( vRay );
+		if ( !Bvh::Occluded( vFrom, vRay / flLength, flLength - RAY_BIAS ) )
+			return true;
+	}
+
+	return false;
+}
+
+// Once the lights have their channels, the light in each of a luxel's: the one that shows there and gives it the
+// most. With none that shows it's the one whose reach it's furthest into, so a light keeps its channel wherever it
+// reaches, shadowed or not, and neighbouring luxels' strengths can be filtered
+void Assign( uint nLuxel, bool bSurface )
+{
+	const Luxel luxel = Luxels[nLuxel];
+	const float flSlack = length( luxel.Du ) * 2.0;
+	float4 vSeen = float4( 0.0, 0.0, 0.0, 0.0 );
 	float4 vReach = float4( 0.0, 0.0, 0.0, 0.0 );
-	uint nIndices = 0xFFFFFFFF;
+	uint4 vSeenLight = uint4( 0xFFu, 0xFFu, 0xFFu, 0xFFu );
+	uint4 vReachLight = uint4( 0xFFu, 0xFFu, 0xFFu, 0xFFu );
 
 	for ( int l = 0; l < g_nLightCount; l++ )
 	{
 		float3 vToLight;
 		float flDistance;
-		const float flStrength = Attenuation( l, luxel.Position, vToLight, flDistance, length( luxel.Du ) * 2.0 );
-		const uint nChannel = BakeLights[l].Channel;
-		if ( flStrength <= vReach[nChannel] )
+		const float flStrength = Attenuation( l, luxel.Position, vToLight, flDistance, flSlack );
+		if ( flStrength <= 0.0 )
 			continue;
 
-		vReach[nChannel] = flStrength;
-		nIndices = ( nIndices & ~( 0xFFu << ( nChannel * 8 ) ) ) | ( (uint)l << ( nChannel * 8 ) );
+		const uint nChannel = BakeLights[l].Channel;
+		if ( flStrength > vReach[nChannel] )
+		{
+			vReach[nChannel] = flStrength;
+			vReachLight[nChannel] = l;
+		}
+
+		// With all of it behind the surface it lights nothing here, as a pass has it, nor in the luxels beside this one
+		const float flSize = Lights[l].Type == LightType::LightTypeDirectional ? BakeLights[l].SunSize * flDistance : max( Lights[l].ShapeSize.x, 1.0 );
+		const float flFacing = bSurface ? dot( luxel.Normal, vToLight ) : 1.0;
+		if ( flFacing * flDistance < -( 2.0 * flSize + flSlack ) )
+			continue;
+
+		// Edge on, it still counts for a little
+		const float flGives = Gives( l, flStrength, max( flFacing, 0.05 ) );
+		if ( flGives <= vSeen[nChannel] || !SeenNear( l, luxel, vToLight, flDistance, bSurface ) )
+			continue;
+
+		vSeen[nChannel] = flGives;
+		vSeenLight[nChannel] = l;
 	}
+
+	uint nIndices = 0;
+	for ( uint c = 0; c < 4; c++ )
+		nIndices |= ( vSeen[c] > 0.0 ? vSeenLight[c] : vReachLight[c] ) << ( c * 8 );
 
 	OutIndices[nLuxel] = nIndices;
 }
@@ -362,7 +531,7 @@ RWTexture3D<float4> LiveProbes < Attribute( "LiveProbes" ); >;
 RWTexture3D<float4> LiveProbeStrengths < Attribute( "LiveProbeStrengths" ); >;
 RWTexture3D<float4> LiveFog < Attribute( "LiveFog" ); >;
 
-#if D_STAGE >= 3
+#if D_STAGE == 3 || D_STAGE == 4
 uint ProbeLuxel( int3 vCell )
 {
 	return g_nProbeFirst + ( ( vCell.z * g_vProbeSize.y + vCell.y ) * g_vProbeSize.x + vCell.x ) * 6u;
@@ -483,6 +652,9 @@ void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float
 		#elif D_STAGE == 2
 			if ( nLuxel < (uint)g_nLuxelCount )
 				Prepare( nLuxel, nLuxel < nSurfaces );
+		#elif D_STAGE == 5
+			if ( nLuxel < (uint)g_nLuxelCount )
+				Assign( nLuxel, nLuxel < nSurfaces );
 		#else
 			if ( vThreadId.x < (uint)( g_vProbeSize.x * g_vProbeSize.y * g_vProbeSize.z ) )
 				ResolveProbe( vThreadId.x );

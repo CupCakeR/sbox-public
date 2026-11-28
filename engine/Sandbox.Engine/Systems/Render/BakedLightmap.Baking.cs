@@ -53,6 +53,14 @@ public sealed partial class BakedLightmap : ISceneCompile
 	// ambient light, indices and strengths. With no volume they're the fog's: the light each probe scatters
 	sealed record Lightmap( LightmapTextures Textures, Light[] Lights, (LightProbeVolume Volume, Texture[] Textures)[] Probes );
 
+	// What a bake found of its lights: the channel each got, how much of the scene each pair lights together, a row for
+	// each light with the pair in the lower numbered light's and a light with itself how much it lights at all, and the
+	// places more than four of them reach, each with how many luxels it is and the most lights that reach one
+	internal sealed record LightSharing( Light[] Lights, int[] Channels, uint[] Shared, (Vector3 Position, int Luxels, int Lights)[] Crowded );
+
+	// The last bake's, for telling why a light was left out somewhere
+	internal LightSharing Sharing { get; private set; }
+
 	// The bake that's running
 	CancellationTokenSource running;
 
@@ -472,8 +480,12 @@ public sealed partial class BakedLightmap : ISceneCompile
 		if ( bakeSurfaces.Count > 0 )
 			surfaceBuffer.SetData( CollectionsMarshal.AsSpan( bakeSurfaces ) );
 
-		// A luxel holds four lights, the sun one of them. Past that two share a channel and only the stronger shows
-		var crowded = lights.Length > 0 ? PackLights( lights, lightBuffer, bakeLightBuffer ) : 0;
+		// Each pair of lights' share of the scene, counted as the luxels are prepared
+		using var sharedBuffer = new GpuBuffer<uint>( Math.Max( 1, lights.Length * lights.Length ) );
+		sharedBuffer.Clear();
+
+		var bakeLights = PackLights( lights, lightBuffer );
+		if ( lights.Length > 0 ) bakeLightBuffer.SetData( bakeLights.AsSpan() );
 
 		var shader = new ComputeShader( "shaders/passes/lighting/lightmap_bake_cs.shader" );
 		var attributes = shader.Attributes;
@@ -488,6 +500,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 		attributes.Set( "OcclusionDistance", AmbientOcclusion );
 		attributes.Set( "OutIndices", indexBuffer );
 		attributes.Set( "OutSpread", spreadBuffer );
+		attributes.Set( "OutShared", sharedBuffer );
 		attributes.Set( "OutBounces", bounceBuffer );
 		attributes.Set( "Bounces", Bounces );
 		attributes.Set( "LuxelCount", placed.Length );
@@ -512,20 +525,45 @@ public sealed partial class BakedLightmap : ISceneCompile
 		attributes.Set( "SkyLeft", skyRotation * Vector3.Left );
 		attributes.Set( "SkyUp", skyRotation * Vector3.Up );
 
-		// Once, what's the same every pass. A luxel under another surface would bake black, or lit from its far side, and
-		// bleed out along the join, so it moves out to that surface's open side. Then where in each luxel it can be lit
-		// from, and the lights in its channels
-		attributes.SetCombo( "D_STAGE", 2 );
-		attributes.Set( "LuxelSize", luxelSize );
-
-		for ( int i = 0; i < placed.Length; i += 1 << 20 )
+		// Once, what's the same every pass, a few luxels at a time: each traces a ray at every light near it
+		void Prepare( int stage )
 		{
-			attributes.Set( "LuxelOffset", i );
-			shader.Dispatch( Math.Min( 1 << 20, placed.Length - i ), 1, 1 );
+			attributes.SetCombo( "D_STAGE", stage );
+
+			for ( int i = 0; i < placed.Length; i += 1 << 18 )
+			{
+				attributes.Set( "LuxelOffset", i );
+				shader.Dispatch( Math.Min( 1 << 18, placed.Length - i ), 1, 1 );
+			}
 		}
 
-		// A luxel's lights never change from here, so their textures are made now, as the bytes they're saved as
+		// A luxel under another surface would bake black, or lit from its far side, and bleed out along the join, so it
+		// moves out to that surface's open side. Then where in each luxel it can be lit from, and the lights it sees
+		attributes.Set( "LuxelSize", luxelSize );
+		Prepare( 2 );
+
+		// A luxel holds four lights, one a channel, and a light keeps its channel everywhere. Lights that are seen from
+		// the same luxels get different ones, and past four two share a channel and only the stronger shows
 		var indices = new uint[placed.Length];
+		var shared = new uint[Math.Max( 1, lights.Length * lights.Length )];
+		indexBuffer.GetData( indices.AsSpan() );
+		sharedBuffer.GetData( shared.AsSpan() );
+
+		var channels = PackChannels( lights.Select( x => x is DirectionalLight ).ToArray(), shared, out var crowded );
+		for ( int i = 0; i < lights.Length; i++ ) bakeLights[i].Channel = (uint)channels[i];
+		if ( lights.Length > 0 ) bakeLightBuffer.SetData( bakeLights.AsSpan() );
+
+		// Where more than four are seen, some are left out whatever their channels
+		var crowds = Enumerable.Range( 0, placed.Length ).Where( i => indices[i] > 4 )
+			.GroupBy( i => (Vector3Int)(placed[i].Position / 128 + 4096) )
+			.Select( x => (Position: ((Vector3)x.Key - 4095.5f) * 128, Luxels: x.Count(), Lights: (int)x.Max( i => indices[i] )) )
+			.OrderByDescending( x => x.Luxels )
+			.ToArray();
+
+		Sharing = new LightSharing( lights, channels, shared, crowds );
+
+		// The lights in each luxel's channels. They never change from here, so their textures are made now, as the bytes they're saved as
+		Prepare( 5 );
 		indexBuffer.GetData( indices.AsSpan() );
 		var texels = new uint[size.x * size.y];
 		Array.Fill( texels, uint.MaxValue );
@@ -655,7 +693,11 @@ public sealed partial class BakedLightmap : ISceneCompile
 		Scene.Editor?.MarkBakeReferencesChanged();
 
 		if ( crowded > 0 )
-			Log.Warning( $"Lightmap: more than four baked lights reach the same place, the sun counted. Make some of them dynamic, shrink their radius or move them apart." );
+		{
+			var where = crowds.Length > 0 ? $" More than four reach {crowds.Sum( x => x.Luxels ):n0} luxels, most of them around {crowds[0].Position}." : "";
+			Log.Warning( $"Lightmap: {crowded} baked lights share a channel with another that lights the same surfaces, the sun counted, and only the stronger shows there.{where} Make some of them dynamic, shrink their radius or move them apart." );
+		}
+
 		Log.Info( $"Traced a {size.x}x{size.y} lightmap: {surfaces:n0} luxels of {luxelSize:0.##} units, {probeSets.Sum( x => x.Size.x * x.Size.y * x.Size.z ):n0} probes, {meshes.Length} meshes, {lightmapped.Length} of {models.Length} models, {lights.Length} lights, {vertices.Count / 3:n0} triangles, {timer.Elapsed.TotalSeconds:0.0}s" );
 	}
 
@@ -684,49 +726,84 @@ public sealed partial class BakedLightmap : ISceneCompile
 	const float MaxSunSize = 0.045f;
 
 	/// <summary>
-	/// Upload the lights as the renderer packs them, with the lightmap channel each one writes to. Returns how many
-	/// had to share a channel with a light they overlap.
+	/// Upload the lights as the renderer packs them. Returns what else the bake needs of each, with no lightmap channel yet.
 	/// </summary>
-	static int PackLights( Light[] lights, GpuBuffer lightBuffer, GpuBuffer<BakeLight> bakeLightBuffer )
+	static BakeLight[] PackLights( Light[] lights, GpuBuffer lightBuffer )
 	{
 		var packed = new Borealis.Features.LightBinnerFeature.GpuLight[lights.Length];
 		var bakeLights = new BakeLight[lights.Length];
-		var channels = new int[lights.Length];
-		var crowded = 0;
 
 		{
 			for ( int i = 0; i < lights.Length; i++ )
 			{
-				// How far into this light's reach each channel's lights come. It takes the first free channel, or shares the
-				// one it clashes with least
-				// Reach is a sphere, so lights that never light the same surface can still clash. Count the luxels they share to fix that
-				var clash = new float[4];
-				for ( int j = 0; j < i; j++ )
-					clash[channels[j]] = MathF.Max( clash[channels[j]], Overlap( lights[i], lights[j] ) );
-
-				channels[i] = Array.IndexOf( clash, clash.Min() );
-				if ( clash[channels[i]] > 0 ) crowded++;
-
 				// Over 4 pi, the phase function a light's fog goes through averages out
 				var colour = lights[i].SceneObject.LightColor;
 				var fog = lights[i].FogMode == Light.FogInfluence.Disabled ? Vector3.Zero : new Vector3( colour.r, colour.g, colour.b ) * lights[i].FogStrength / (4 * MathF.PI);
 
 				// As the light binner packs it, so the bake reads what the renderer lights with
 				LightPacking.Pack( lights[i].SceneObject, out packed[i], out _, out _ );
-				bakeLights[i] = new BakeLight { ToSun = -lights[i].WorldRotation.Forward, Channel = (uint)channels[i], Fog = fog, SunSize = MaxSunSize * (1.0f - Math.Clamp( lights[i].ShadowHardness, 0.0f, 1.0f )), NoShadows = lights[i].Shadows ? 0u : 1u };
+				bakeLights[i] = new BakeLight { ToSun = -lights[i].WorldRotation.Forward, Fog = fog, SunSize = MaxSunSize * (1.0f - Math.Clamp( lights[i].ShadowHardness, 0.0f, 1.0f )), NoShadows = lights[i].Shadows ? 0u : 1u };
 			}
 		}
 
-		lightBuffer.SetData<byte>( MemoryMarshal.AsBytes( packed.AsSpan() ) );
-		bakeLightBuffer.SetData( bakeLights.AsSpan() );
-		return crowded;
+		if ( lights.Length > 0 ) lightBuffer.SetData<byte>( MemoryMarshal.AsBytes( packed.AsSpan() ) );
+		return bakeLights;
 	}
 
-	// How far two lights' reaches run into each other, 0 if they don't
-	static float Overlap( Light a, Light b )
+	/// <summary>
+	/// Give each light the lightmap channel it writes to, from how much of the scene each pair of them lights together:
+	/// a row for each light, the pair in the lower numbered light's. Returns them with how many had to share a channel
+	/// with a light they share some of it with.
+	/// </summary>
+	internal static int[] PackChannels( bool[] suns, uint[] shared, out int crowded )
 	{
-		if ( a is DirectionalLight || b is DirectionalLight ) return float.MaxValue;
-		return MathF.Max( 0, a.SceneObject.Radius + b.SceneObject.Radius - a.WorldPosition.Distance( b.WorldPosition ) );
+		var count = suns.Length;
+		var channels = new int[count];
+		Array.Fill( channels, -1 );
+
+		long Shared( int a, int b ) => shared[Math.Min( a, b ) * count + Math.Max( a, b )];
+
+		// What a light shares with the lights in each channel so far
+		long[] Clash( int light )
+		{
+			var clash = new long[4];
+			for ( int other = 0; other < count; other++ )
+				if ( other != light && channels[other] >= 0 ) clash[channels[other]] += Shared( light, other );
+
+			return clash;
+		}
+
+		// The sun first, so it keeps the first channel, then the lights that share the most, while there's the most room for them
+		var order = Enumerable.Range( 0, count )
+			.OrderBy( i => !suns[i] )
+			.ThenByDescending( i => Enumerable.Range( 0, count ).Sum( j => j == i ? 0 : Shared( i, j ) ) )
+			.ToArray();
+
+		// Each takes the first free channel, or the one it shares least with
+		foreach ( var light in order )
+		{
+			var clash = Clash( light );
+			channels[light] = Array.IndexOf( clash, clash.Min() );
+		}
+
+		// Then moves to another if the lights that came after it left it sharing less there, until none does. Each move
+		// leaves less shared in all, so it ends
+		for ( var moved = true; moved; )
+		{
+			moved = false;
+
+			foreach ( var light in order.Where( i => !suns[i] ) )
+			{
+				var clash = Clash( light );
+				if ( clash.Min() >= clash[channels[light]] ) continue;
+
+				channels[light] = Array.IndexOf( clash, clash.Min() );
+				moved = true;
+			}
+		}
+
+		crowded = Enumerable.Range( 0, count ).Count( i => Clash( i )[channels[i]] > 0 );
+		return channels;
 	}
 
 	/// <summary>
