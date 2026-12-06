@@ -1,3 +1,18 @@
+> [!NOTE]
+> **CupCakeR fork.** This branch is Facepunch's `master` plus the changes below, kept on top of upstream.
+>
+> **Lightmap bake**
+> - **Finite ray check:** a ray whose origin or direction isn't finite is left untraced, so a luxel with a zero-length normal can't walk the whole BVH, time out the GPU (TDR) and crash big bakes. `bvh.slangh`. Proposed upstream in [Facepunch/sbox-public#12601](https://github.com/Facepunch/sbox-public/pull/12601).
+> - **Channels by visibility:** lights only compete for a lightmap channel if they light the same luxels (counted with shadow rays), not when their range spheres overlap. `lightmap_bake_cs.shader`, `BakedLightmap.Baking.cs`
+> - **Visible light wins:** in each luxel a channel holds the brightest light that's actually visible there, not the one with the strongest falloff behind a wall.
+> - **Bake Direct Light:** lights without mixed shadows bake their direct light into the irradiance and take no channel, so the 4-lights-per-luxel limit only applies to mixed-shadow lights. Toggle in the Lighting dock.
+> - **Stable light order:** baked lights are sorted by id, so bakes of different light states use the same numbering.
+>
+> **Editor**
+> - **Hotload:** an assembly a loaded package first gets in a hotload is enrolled, so a project's editor code compiled after the project loaded reaches the editor.
+>
+> Building the engine restores Facepunch's compiled `lightmap_bake_cs.shader_c`. Recompile the shader after every build, or bakes come out without the changes above.
+
 <div align="center">
   <img src="https://sbox.game/img/sbox-logo-square.svg" width="80px" alt="s&box logo">
 
