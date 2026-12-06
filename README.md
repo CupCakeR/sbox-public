@@ -6,6 +6,7 @@
 > - **Channels by visibility:** lights only compete for a lightmap channel if they light the same luxels (counted with shadow rays), not when their range spheres overlap. `lightmap_bake_cs.shader`, `BakedLightmap.Baking.cs`
 > - **Visible light wins:** in each luxel a channel holds the brightest light that's actually visible there, not the one with the strongest falloff behind a wall.
 > - **Bake Direct Light:** lights without mixed shadows bake their direct light into the irradiance and take no channel, so the 4-lights-per-luxel limit only applies to mixed-shadow lights. Toggle in the Lighting dock.
+> - **Emissive and colour again:** the baker reads self illumination (`g_tSelfIllumMask`, tint, brightness, scale, albedo factor) and the colour texture (`g_tColor`) through Borealis materials, as Borealis dropped the material system calls it used, leaving every bake without glow and many materials grey. `BakedLightmap.Baking.cs`
 > - **Stable light order:** baked lights are sorted by id, so bakes of different light states use the same numbering.
 >
 > **Editor**
