@@ -112,8 +112,8 @@ public sealed partial class ScriptSystem
 			ReuseUnchangedAssembly = true,
 			AllowAdditionalAssemblies = true,
 			CanReuseAssembly = CanReuseAssembly,
-			DeclarationAttributes = DeclarationAttributes,
-			DeclarationAttributesKey = declaration => DeclarationAttributesKey( declaration ),
+			SourceLocationAttribute = SourceLocationConstructor,
+			XmlSummaryAttribute = DescriptionConstructor,
 			FieldInitializerAttribute = typeof( Upgraders.InitializedByAttribute ).GetConstructor( [typeof( string )] ),
 			AssemblyChanged = ReplaceAssembly,
 			TypesAdded = AddTypes
@@ -157,10 +157,9 @@ public sealed partial class ScriptSystem
 		Module.SetStartupStore( "local", new() );
 		var result = Module.Execute( source, filePath );
 		_restoreOnTick = Module.IsFaulted;
-		if ( !Module.IsFaulted )
+		if ( !Module.IsFaulted && result.Success && Module.Assembly is null )
 		{
-			if ( result.Success && Module.Assembly is null ) UnregisterAssembly();
-			WarmMethods();
+			UnregisterAssembly();
 		}
 		return result.Success;
 	}

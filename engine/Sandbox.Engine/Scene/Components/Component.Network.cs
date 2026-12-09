@@ -11,6 +11,8 @@ public abstract partial class Component
 
 	private Dictionary<string, IInterpolatedSyncVar> InterpolatedVars;
 
+	internal void ClearInterpolatedVars() => InterpolatedVars?.Clear();
+
 	/// <summary>
 	/// True if this is a networked object and is owned by another client. This means that we're
 	/// not controlling this object, so shouldn't try to move it or anything.
@@ -118,7 +120,7 @@ public abstract partial class Component
 		if ( !net.dataTable.IsRegistered( slot ) || net.dataTable.HasControl( slot ) )
 			return p.Value;
 
-		if ( InterpolatedVars is not null && InterpolatedVars.TryGetValue( p.PropertyName, out var i ) )
+		if ( InterpolatedVars is not null && InterpolatedVars.TryGetValue( p.PropertyName, out var i ) && !i.IsEmpty )
 			return (T)i.Query( Time.NowDouble );
 
 		return p.Value;

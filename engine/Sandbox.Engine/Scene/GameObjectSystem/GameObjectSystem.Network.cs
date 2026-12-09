@@ -9,6 +9,8 @@ public abstract partial class GameObjectSystem : IDeltaSnapshot
 	private readonly Dictionary<string, IInterpolatedSyncVar> InterpolatedVars = new();
 	private NetworkTable dataTable = new();
 
+	internal void ClearInterpolatedVars() => InterpolatedVars.Clear();
+
 	private Guid _id;
 	public Guid Id
 	{
@@ -152,7 +154,7 @@ public abstract partial class GameObjectSystem : IDeltaSnapshot
 		if ( !dataTable.IsRegistered( slot ) || dataTable.HasControl( slot ) )
 			return p.Value;
 
-		if ( InterpolatedVars.TryGetValue( p.PropertyName, out var i ) )
+		if ( InterpolatedVars.TryGetValue( p.PropertyName, out var i ) && !i.IsEmpty )
 			return (T)i.Query( Time.NowDouble );
 
 		return p.Value;
