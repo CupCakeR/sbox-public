@@ -154,6 +154,10 @@ internal sealed partial class PackageLoader : IDisposable
 		var batch = new List<(PackageManager.ActivePackage ap, string filename)>();
 		var orderer = new AssemblyOrderer();
 
+		// Assemblies a package didn't have when it was loaded. A swap reaches enrollers through the register event, these
+		// have nothing to swap and go to the enrollers that loaded their package
+		var firstVersions = new List<(PackageManager.ActivePackage ap, LoadedAssembly assembly)>();
+
 		foreach ( var e in Package.SortByReferences( changedPackageDlls, x => x.ap.Package ) )
 		{
 			// don't load editor dlls here unless we're in tools mode
@@ -171,6 +175,9 @@ internal sealed partial class PackageLoader : IDisposable
 			var result = LoadAssemblyFromPackage( e.ap, e.filename, bytes, skipUnchanged: true );
 			if ( result is not null )
 				changedPackages.Add( e.ap );
+
+			if ( result?.Assembly is not null && result.IsFirstVersion )
+				firstVersions.Add( (e.ap, result) );
 
 			if ( result is not null && !result.FastHotload )
 			{
@@ -198,6 +205,14 @@ internal sealed partial class PackageLoader : IDisposable
 		foreach ( var package in Package.SortByReferences( dependentPackages, x => x.Package ) )
 		{
 			LoadAllAssembliesFromPackage( package );
+		}
+
+		foreach ( var (ap, assembly) in firstVersions )
+		{
+			foreach ( var enroller in Enrollers.Where( x => x.HasPackage( ap.Package ) ).ToArray() )
+			{
+				enroller.Add( assembly );
+			}
 		}
 	}
 

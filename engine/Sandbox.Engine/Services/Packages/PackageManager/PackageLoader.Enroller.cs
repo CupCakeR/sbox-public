@@ -25,6 +25,14 @@ internal sealed partial class PackageLoader : IDisposable
 		/// </summary>
 		private HashSet<LoadedAssembly> loaded = new HashSet<LoadedAssembly>();
 
+		/// <summary>
+		/// The packages this enroller loaded, so an assembly one of them first gets later, like a project's
+		/// editor assembly compiled after the project was loaded, is enrolled too.
+		/// </summary>
+		private HashSet<string> packages = new( StringComparer.OrdinalIgnoreCase );
+
+		internal bool HasPackage( Package package ) => packages.Any( package.IsNamed );
+
 		internal Enroller( PackageLoader loader, string name )
 		{
 			this.packageLoader = loader;
@@ -68,6 +76,8 @@ internal sealed partial class PackageLoader : IDisposable
 
 			packageLoader.LoadPackage( packageName, true );
 			if ( !enrollAssemblies ) return;
+
+			packages.Add( packageName );
 
 			foreach ( var assembly in packageLoader.GetLoadedAssemblies( packageName ) )
 			{
