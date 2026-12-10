@@ -74,7 +74,7 @@ public sealed partial class BakedLightmap
 
 	/// <summary>
 	/// Bake the direct light of every light without Mixed Shadows into the lightmap along with its bounce, as Hammer's
-	/// static lights are. Only lights with Mixed Shadows or an animation, and a sun with Realtime Sun Shadows, then take one of a luxel's
+	/// static lights are. Only lights that are Stationary, have Mixed Shadows or an animation, and a sun with Realtime Sun Shadows, then take one of a luxel's
 	/// four channels, so any number of the rest can overlap. Their light can't change once baked: turning one off or
 	/// changing its colour does nothing until the next bake. Their highlights and normal mapping come from the lightmap's
 	/// direction, and baked fog only gets their indirect light.

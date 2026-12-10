@@ -78,6 +78,15 @@ public abstract partial class Light : Component, IColorProvider, ExecuteInEditor
 		}
 	}
 
+	/// <summary>
+	/// With the lightmap's Bake Direct Light: keep this light's own channel instead of baking its direct light into the
+	/// lightmap. Its shadows stay baked and its light is drawn live, so it can be turned off, dimmed or recoloured while the
+	/// game runs, as Hammer's stationary lights; it renders no shadow map (Mixed Shadows adds one for moving objects). A
+	/// luxel holds four such lights. An animated light is always kept so. Takes effect at the next bake.
+	/// </summary>
+	[Property, Group( "Shadows", Order = 2 ), Order( 3 ), Advanced]
+	public bool Stationary { get; set; }
+
 	internal void UpdateBakedLightIndex()
 	{
 		if ( _sceneObject.IsValid() )
