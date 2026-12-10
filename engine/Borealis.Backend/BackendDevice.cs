@@ -2297,6 +2297,28 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 	/// <summary>A holder of the texture at <paramref name="path"/> (<see cref="HoldTexture"/>) lets it go: held by nothing and unpinned, it's freed.</summary>
 	public void ReleaseTexture( string path ) => ReleaseTextures( [path] );
 
+	/// <summary>
+	/// The compiled texture at <paramref name="path"/> was written over (a bake saved again): the copy loaded from it is let
+	/// go of, so the next load, and an engine texture borrowing it (<see cref="PinnedTexture"/>), reads the new file. One a
+	/// holder still holds (a model's material) stays with that holder.
+	/// </summary>
+	public void ForgetTextureFile( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) ) return;
+
+		GpuTexture freed = null;
+		lock ( loadedTextures )
+		{
+			if ( textureLives.TryGetValue( path, out var life ) && life.Holders > 0 ) return;
+#pragma warning disable CA2000 // Disposed below, or by the last view holding it (ReleaseViewHold)
+			if ( loadedTextures.Remove( path, out var texture ) && LetGoOfLoaded( texture ) ) freed = texture;
+#pragma warning restore CA2000
+			textureLives.Remove( path );
+		}
+
+		freed?.Dispose();
+	}
+
 	internal void ReleaseTextures( IEnumerable<string> paths )
 	{
 		List<GpuTexture> freed = null;

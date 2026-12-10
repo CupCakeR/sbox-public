@@ -1394,6 +1394,11 @@ internal sealed partial class BorealisVulkanRenderBackend : RenderBackend, IDisp
 		if ( MaterialTextureOf( texture ) is { } backing ) services.AskTexture( backing, requiredMipSize );
 	}
 
+	public override void FileRewritten( Texture texture )
+	{
+		if ( texture?.FilePath() is { } path ) services.ForgetTextureFile( path );
+	}
+
 	public override void Release( object resource )
 	{
 		// While the render thread draws a frame, what it draws with stays until it's done: released at the main thread's next

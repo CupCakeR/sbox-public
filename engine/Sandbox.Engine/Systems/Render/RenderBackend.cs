@@ -77,6 +77,12 @@ internal abstract class RenderBackend
 	public virtual void Release( object resource ) { }
 
 	/// <summary>
+	/// A texture's compiled file was written over and reloaded in place (a bake saved again): forget any copy this device
+	/// read from that file by its path, so the next use reads the new file rather than the old contents.
+	/// </summary>
+	public virtual void FileRewritten( Texture texture ) { }
+
+	/// <summary>
 	/// A texture is drawn this frame at <paramref name="requiredMipSize"/> texels (<see cref="Texture.MarkUsed"/>): a device
 	/// that streams textures keeps the mips that cover it. Any thread.
 	/// </summary>
@@ -325,6 +331,13 @@ internal abstract class RenderBackend
 	internal static void ReleaseEverywhere( object resource )
 	{
 		foreach ( var backend in others ) backend.Release( resource );
+	}
+
+	/// <summary>A texture's compiled file was written over: every device forgets what it read from it.</summary>
+	internal static void FileRewrittenEverywhere( Texture texture )
+	{
+		Default.FileRewritten( texture );
+		foreach ( var backend in others ) backend.FileRewritten( texture );
 	}
 
 	/// <summary>
