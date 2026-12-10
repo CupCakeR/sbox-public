@@ -2299,8 +2299,9 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 
 	/// <summary>
 	/// The compiled texture at <paramref name="path"/> was written over (a bake saved again): the copy loaded from it is let
-	/// go of, so the next load, and an engine texture borrowing it (<see cref="PinnedTexture"/>), reads the new file. One a
-	/// holder still holds (a model's material) stays with that holder.
+	/// go of, so the next load, a holder asking for it again (<see cref="HeldTexture"/>, as a world does for a new bake's
+	/// lightmap) and an engine texture borrowing it (<see cref="PinnedTexture"/>) read the new file. A copy something still
+	/// holds stays alive for what already draws with it, and is not freed: a few MiB a bake until the editor restarts.
 	/// </summary>
 	public void ForgetTextureFile( string path )
 	{
@@ -2309,11 +2310,15 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable
 		GpuTexture freed = null;
 		lock ( loadedTextures )
 		{
+			if ( !loadedTextures.Remove( path, out var texture ) ) return;
+
+			// Held: its holders keep their count on the path, which the new copy takes over when it's asked for again
 			if ( textureLives.TryGetValue( path, out var life ) && life.Holders > 0 ) return;
-#pragma warning disable CA2000 // Disposed below, or by the last view holding it (ReleaseViewHold)
-			if ( loadedTextures.Remove( path, out var texture ) && LetGoOfLoaded( texture ) ) freed = texture;
-#pragma warning restore CA2000
+
 			textureLives.Remove( path );
+#pragma warning disable CA2000 // Disposed below, or by the last view holding it (ReleaseViewHold)
+			if ( LetGoOfLoaded( texture ) ) freed = texture;
+#pragma warning restore CA2000
 		}
 
 		freed?.Dispose();
