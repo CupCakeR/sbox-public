@@ -67,6 +67,12 @@ public sealed partial class BakedLightmap
 	public int Bounces { get; set; } = 2;
 
 	/// <summary>
+	/// The tag that keeps an object, and everything under it, out of the bake's shadows: a lamp's fixture around its own light,
+	/// foliage cards the baker would trace as solid. It still casts realtime shadows.
+	/// </summary>
+	public const string NoShadowTag = "bake_no_shadow";
+
+	/// <summary>
 	/// Bake the direct light of every light without Mixed Shadows into the lightmap along with its bounce, as Hammer's
 	/// static lights are. Only lights with Mixed Shadows or an animation, and a sun with Realtime Sun Shadows, then take one of a luxel's
 	/// four channels, so any number of the rest can overlap. Their light can't change once baked: turning one off or

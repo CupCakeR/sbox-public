@@ -373,7 +373,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 			mesh.Mesh.SetSmoothingAngle( mesh.SmoothingAngle );
 
 			foreach ( var submesh in mesh.Mesh.Triangulate() )
-				Add( submesh.Material, mesh.Color, mesh.RenderType, true, submesh.Vertices.Select( v =>
+				Add( submesh.Material, mesh.Color, BakedShadows( mesh, mesh.RenderType ), true, submesh.Vertices.Select( v =>
 					new BakeVertex( transform.PointToWorld( v.Position ), transform.Rotation * v.Normal, WorldTangent( transform, v.Tangent ), v.LightmapUv ) ).ToArray(), submesh.Indices );
 		}
 
@@ -391,7 +391,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 			var swap = LightmapGeometry.MaterialSwap( model.Model, model.MaterialGroup );
 
 			foreach ( var draw in draws )
-				Add( model.MaterialOverride ?? swap( draw.Material ), model.Tint, model.RenderType, l >= 0, draw.Vertices.Select( ( v, i ) =>
+				Add( model.MaterialOverride ?? swap( draw.Material ), model.Tint, BakedShadows( model, model.RenderType ), l >= 0, draw.Vertices.Select( ( v, i ) =>
 					new BakeVertex( transform.PointToWorld( v.Position ), (transform.Rotation * (v.Normal / transform.Scale)).Normal, WorldTangent( transform, v.Tangent ), (draw.Uvs?[i] ?? default) + offset ) ).ToArray(), draw.Indices );
 		}
 
@@ -716,6 +716,11 @@ public sealed partial class BakedLightmap : ISceneCompile
 
 		Log.Info( $"Traced a {size.x}x{size.y} lightmap: {surfaces:n0} luxels of {luxelSize:0.##} units, {probeSets.Sum( x => x.Size.x * x.Size.y * x.Size.z ):n0} probes, {meshes.Length} meshes, {lightmapped.Length} of {models.Length} models, {lights.Length} lights ({summed} summed), {vertices.Count / 3:n0} triangles, {timer.Elapsed.TotalSeconds:0.0}s" );
 	}
+
+	// An object tagged NoShadowTag, or under one that is, casts no shadow into the bake: a lamp's own fixture around its
+	// light, or alpha-tested cards the baker would trace as solid quads. It keeps its realtime shadows
+	static ModelRenderer.ShadowRenderType BakedShadows( Component component, ModelRenderer.ShadowRenderType shadows ) =>
+		component.GameObject.Tags.Has( NoShadowTag ) ? ModelRenderer.ShadowRenderType.Off : shadows;
 
 	static readonly Vector3[] ProbeAxes = [Vector3.Forward, Vector3.Left, Vector3.Up, Vector3.Backward, Vector3.Right, Vector3.Down];
 
