@@ -47,6 +47,9 @@ public sealed partial class BakedLightmap : ISceneCompile
 		public float SunSize;
 		public Vector3 Fog;
 		public uint NoShadows;
+
+		// Its direct light goes into the irradiance with its bounce, not into a channel
+		public uint Summed;
 	}
 
 	// What a bake lights and the textures it lights it from, which it writes into as it traces. A probe volume's are its
@@ -304,10 +307,12 @@ public sealed partial class BakedLightmap : ISceneCompile
 		// The last bake would draw wrong at its new place
 		Clear();
 
-		// The sun first, so it keeps the first channel
+		// The sun first, so it keeps the first channel. Then by id, not the scene's unordered index, so a light keeps its
+		// number across bakes of the same lights and bakes of different switch states can swap
 		var lights = Scene.GetAll<Light>()
 			.Where( x => x.SceneObject.IsValid() && (x is DirectionalLight || x.GameObject.IsStatic) )
 			.OrderBy( x => x is not DirectionalLight )
+			.ThenBy( x => x.Id )
 			.Take( 255 )
 			.ToArray();
 
@@ -458,8 +463,9 @@ public sealed partial class BakedLightmap : ISceneCompile
 		using var indexBuffer = new GpuBuffer<uint>( placed.Length );
 		using var spreadBuffer = new GpuBuffer<Vector4>( placed.Length );
 
-		// A layer of every luxel for each bounce, 16 bytes a luxel. Halve them to 8 if big lightmaps run out of memory
-		using var bounceBuffer = new GpuBuffer<Vector4>( placed.Length * Math.Max( 1, Bounces ) );
+		// A layer of every luxel for each bounce, and one for the summed lights' direct light, 16 bytes a luxel. Halve
+		// them to 8 if big lightmaps run out of memory
+		using var bounceBuffer = new GpuBuffer<Vector4>( placed.Length * (Math.Max( 1, Bounces ) + 1) );
 		using var surfaceBuffer = new GpuBuffer<BakeSurface>( Math.Max( 1, bakeSurfaces.Count ) );
 		using var triangleBuffer = new GpuBuffer<BakeTriangle>( Math.Max( 1, bakeTriangles.Count ) );
 		using var slotBuffer = new GpuBuffer<int>( slots.Length );
@@ -485,6 +491,16 @@ public sealed partial class BakedLightmap : ISceneCompile
 		sharedBuffer.Clear();
 
 		var bakeLights = PackLights( lights, lightBuffer );
+
+		// Summed lights take no channel. A light with mixed shadows keeps one, its realtime shadows take away its own light.
+		// An animated light keeps one too, so its flicker still shows: its light is applied live over its baked shadows
+		var summed = 0;
+		for ( int i = 0; i < lights.Length && BakeDirectLight; i++ )
+		{
+			if ( lights[i].MixedShadows || lights[i].AnimationEnabled || lights[i] is DirectionalLight && RealtimeSunShadows ) continue;
+			bakeLights[i].Summed = 1;
+			summed++;
+		}
 		if ( lights.Length > 0 ) bakeLightBuffer.SetData( bakeLights.AsSpan() );
 
 		var shader = new ComputeShader( "shaders/passes/lighting/lightmap_bake_cs.shader" );
@@ -698,7 +714,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 			Log.Warning( $"Lightmap: {crowded} baked lights share a channel with another that lights the same surfaces, the sun counted, and only the stronger shows there.{where} Make some of them dynamic, shrink their radius or move them apart." );
 		}
 
-		Log.Info( $"Traced a {size.x}x{size.y} lightmap: {surfaces:n0} luxels of {luxelSize:0.##} units, {probeSets.Sum( x => x.Size.x * x.Size.y * x.Size.z ):n0} probes, {meshes.Length} meshes, {lightmapped.Length} of {models.Length} models, {lights.Length} lights, {vertices.Count / 3:n0} triangles, {timer.Elapsed.TotalSeconds:0.0}s" );
+		Log.Info( $"Traced a {size.x}x{size.y} lightmap: {surfaces:n0} luxels of {luxelSize:0.##} units, {probeSets.Sum( x => x.Size.x * x.Size.y * x.Size.z ):n0} probes, {meshes.Length} meshes, {lightmapped.Length} of {models.Length} models, {lights.Length} lights ({summed} summed), {vertices.Count / 3:n0} triangles, {timer.Elapsed.TotalSeconds:0.0}s" );
 	}
 
 	static readonly Vector3[] ProbeAxes = [Vector3.Forward, Vector3.Left, Vector3.Up, Vector3.Backward, Vector3.Right, Vector3.Down];

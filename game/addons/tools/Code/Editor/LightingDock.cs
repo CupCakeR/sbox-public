@@ -157,6 +157,7 @@ public sealed class LightingDock : Widget
 		transport.AddRow( properties.GetProperty( nameof( lightmap.AmbientOcclusion ) ) );
 		layout.Add( transport );
 		Toggle( nameof( lightmap.RealtimeSunShadows ), "Realtime sun shadows" );
+		Toggle( nameof( lightmap.BakeDirectLight ), "Bake direct light" );
 
 		layout.AddSpacingCell( 6 );
 		AddSection( layout, "Volumes", "view_in_ar" );

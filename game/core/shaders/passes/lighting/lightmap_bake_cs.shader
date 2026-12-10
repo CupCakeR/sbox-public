@@ -35,6 +35,7 @@ struct BakeLight
 	float SunSize;	// A directional light's radius in radians, from its shadow hardness
 	float3 Fog;		// The colour it gives fog
 	uint NoShadows;	// Its shadows are off
+	uint Summed;	// Its direct light goes into the luxel's irradiance with its bounce, not into a channel
 };
 
 // What a ray hits: the colour light bounces off it with and the light it gives off
@@ -81,6 +82,10 @@ float g_flOcclusionDistance < Attribute( "OcclusionDistance" ); >;
 
 int g_nLuxelOffset < Attribute( "LuxelOffset" ); >;
 int g_nLuxelCount < Attribute( "LuxelCount" ); >;
+
+// The summed lights' direct light, for the light a ray finds where it hits: a layer of OutBounces past the bounces'.
+// Its own buffer would be one read-write buffer more than the trace stage gets bound, and leaves another unbound
+#define SUMMED_LAYER ( (uint)max( g_nBounces, 1 ) * (uint)g_nLuxelCount )
 int g_nLightCount < Attribute( "LightCount" ); >;
 int g_nLightmapWidth < Attribute( "LightmapWidth" ); >;
 int g_nLightmapHeight < Attribute( "LightmapHeight" ); >;
@@ -214,6 +219,33 @@ float3 DirectLight( float3 vPosition, float3 vNormal, inout uint nState )
 	return vLight;
 }
 
+// What the summed lights give a point facing a way, before its albedo, towards a point across each light as Visibility
+// takes it. Where it comes from, by brightness, in vTowards
+float3 SummedLight( float3 vPosition, float3 vNormal, float2 vAcross, out float3 vTowards )
+{
+	float3 vLight = float3( 0.0, 0.0, 0.0 );
+	vTowards = float3( 0.0, 0.0, 0.0 );
+
+	for ( int l = 0; l < g_nLightCount; l++ )
+	{
+		if ( BakeLights[l].Summed == 0u )
+			continue;
+
+		float3 vToLight;
+		float flDistance;
+		const float flStrength = Attenuation( l, vPosition, vToLight, flDistance );
+		const float flNDotL = dot( vNormal, vToLight );
+		if ( flStrength <= 0.0 || flNDotL <= 0.0 )
+			continue;
+
+		const float3 vGiven = Lights[l].Color * ( flStrength * flNDotL * Visibility( l, vPosition, vToLight, flDistance, vAcross ) );
+		vLight += vGiven;
+		vTowards += vToLight * dot( vGiven, float3( 0.2126, 0.7152, 0.0722 ) );
+	}
+
+	return vLight;
+}
+
 // Reuse accumulated static-light strengths at lightmapped hits. Trace the lights directly if the hit has no baked luxel
 // yet.
 float3 HitLight( BakeTriangle tri, float2 vBarycentrics, float3 vPosition, float3 vNormal, bool bBack, inout uint nState, out int nSlot )
@@ -226,7 +258,7 @@ float3 HitLight( BakeTriangle tri, float2 vBarycentrics, float3 vPosition, float
 
 	const float4 vStrengths = OutStrengths[nSlot] / float( g_nPass );
 	const uint nIndices = OutIndices[nSlot];
-	float3 vLight = float3( 0.0, 0.0, 0.0 );
+	float3 vLight = OutBounces[SUMMED_LAYER + nSlot].rgb / float( g_nPass );
 
 	for ( uint c = 0; c < 4; c++ )
 	{
@@ -322,6 +354,10 @@ uint Count( Luxel luxel, bool bSurface )
 
 	for ( int l = 0; l < g_nLightCount; l++ )
 	{
+		// Summed into the irradiance, it takes no channel
+		if ( BakeLights[l].Summed != 0u )
+			continue;
+
 		float3 vToLight;
 		float flDistance;
 		const float flStrength = Attenuation( l, vOrigin, vToLight, flDistance );
@@ -493,6 +529,9 @@ void Assign( uint nLuxel, bool bSurface )
 
 	for ( int l = 0; l < g_nLightCount; l++ )
 	{
+		if ( BakeLights[l].Summed != 0u )
+			continue;
+
 		float3 vToLight;
 		float flDistance;
 		const float flStrength = Attenuation( l, luxel.Position, vToLight, flDistance, flSlack );
@@ -615,17 +654,20 @@ void ResolveProbe( uint nProbe )
 }
 #endif
 
-// What each thread traced: its ray's glow, the albedo and luxel of what it hit, what the lights give that, and its
-// own lights' strengths. The first's alpha is 1 for a ray that went into the back of a surface
-groupshared float4 g_vTraced[64][4];
+// What each thread traced: its ray's glow, the albedo and luxel of what it hit, what the lights give that, its own
+// lights' strengths, and what the summed lights give it and where from. The first's alpha is 1 for a ray that went
+// into the back of a surface
+groupshared float4 g_vTraced[64][6];
 
 // For a backface hit, borrow a trace without a backface hit from a lane one or two places away in the workgroup.
-void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float3 vAlbedo, inout int nSlot, inout float3 vLit, inout float4 vStrengths )
+void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float3 vAlbedo, inout int nSlot, inout float3 vLit, inout float4 vStrengths, inout float3 vSummed, inout float3 vSummedTowards )
 {
 	g_vTraced[nThread][0] = float4( vGlow, bInside ? 1.0 : 0.0 );
 	g_vTraced[nThread][1] = float4( vAlbedo, asfloat( nSlot ) );
 	g_vTraced[nThread][2] = float4( vLit, 0.0 );
 	g_vTraced[nThread][3] = vStrengths;
+	g_vTraced[nThread][4] = float4( vSummed, 0.0 );
+	g_vTraced[nThread][5] = float4( vSummedTowards, 0.0 );
 	GroupMemoryBarrierWithGroupSync();
 
 	for ( int n = 0; n < 4 && bInside; n++ )
@@ -639,6 +681,8 @@ void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float
 		nSlot = asint( g_vTraced[nOther][1].a );
 		vLit = g_vTraced[nOther][2].rgb;
 		vStrengths = g_vTraced[nOther][3];
+		vSummed = g_vTraced[nOther][4].rgb;
+		vSummedTowards = g_vTraced[nOther][5].xyz;
 		bInside = false;
 	}
 }
@@ -703,6 +747,10 @@ void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float
 		vStrengths[c] = flStrength * Visibility( nLight, vOrigin, vToLight, flDistance, -vJitter );
 	}
 
+	// The summed lights, lit the same way. A probe's luxel faces its axis
+	float3 vSummedTowards;
+	float3 vSummed = SummedLight( vOrigin, luxel.Normal, -vJitter, vSummedTowards );
+
 	const float3 vFirst = SpreadDirection( luxel.Normal, Spread( nLuxel, 1u ) );
 	float3 vGlow = float3( 0.0, 0.0, 0.0 );
 	float3 vAlbedo = float3( 0.0, 0.0, 0.0 );
@@ -732,11 +780,12 @@ void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float
 		vLit = HitLight( tri, hit.Barycentrics, vPosition, vNormal, bBack, nState, nSlot );
 	}
 
-	TakeFromBeside( nThread, bBack && bSurface, vGlow, vAlbedo, nSlot, vLit, vStrengths );
+	TakeFromBeside( nThread, bBack && bSurface, vGlow, vAlbedo, nSlot, vLit, vStrengths, vSummed, vSummedTowards );
 	float3 vRadiance = vGlow;
 
 	OutStrengths[nLuxel] += vStrengths;
 	OutSpread[nLuxel] += vStrengths * vStrengths;
+	OutBounces[SUMMED_LAYER + nLuxel] += float4( vSummed, 0.0 );
 
 	// And what it gives back: its static lights, and the light that reached its luxel off one bounce fewer. Each
 	// count of bounces is a layer, so the one ray adds a bounce to every layer and none go past g_nBounces
@@ -747,8 +796,10 @@ void TakeFromBeside( uint nThread, bool bInside, inout float3 vGlow, inout float
 		vRadiance = vGlow + vAlbedo * ( vLit + ( nSlot >= 0 ? OutBounces[nLayer + nSlot].rgb / float( g_nPass ) : float3( 0.0, 0.0, 0.0 ) ) );
 	}
 
-	OutIrradiance[nLuxel] += float4( vRadiance, bSurface ? flOpen : float( bBack ) );
+	// The summed lights' direct light with it, as bright as it is from where it comes, and in its noise
+	OutIrradiance[nLuxel] += float4( vRadiance + vSummed, bSurface ? flOpen : float( bBack ) );
 	const float flBrightness = dot( vRadiance, float3( 0.2126, 0.7152, 0.0722 ) );
-	OutDirection[nLuxel] += float4( vFirst * flBrightness, flBrightness * flBrightness );
+	const float flSample = flBrightness + dot( vSummed, float3( 0.2126, 0.7152, 0.0722 ) );
+	OutDirection[nLuxel] += float4( vFirst * flBrightness + vSummedTowards, flSample * flSample );
 }
 
