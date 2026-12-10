@@ -497,7 +497,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 		var summed = 0;
 		for ( int i = 0; i < lights.Length && BakeDirectLight; i++ )
 		{
-			if ( lights[i].MixedShadows || lights[i].AnimationEnabled || lights[i] is DirectionalLight && RealtimeSunShadows ) continue;
+			if ( lights[i].MixedShadows || lights[i].Stationary || lights[i].AnimationEnabled || lights[i] is DirectionalLight && RealtimeSunShadows ) continue;
 			bakeLights[i].Summed = 1;
 			summed++;
 		}
