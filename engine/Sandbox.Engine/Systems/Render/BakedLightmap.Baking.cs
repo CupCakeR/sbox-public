@@ -151,7 +151,8 @@ public sealed partial class BakedLightmap : ISceneCompile
 
 		ct.ThrowIfCancellationRequested();
 
-		foreach ( var light in Scene.GetAll<Light>() )
+		// Disabled ones too: they keep their number for the bakes they're on in
+		foreach ( var light in Scene.Components.GetAll<Light>( FindMode.EverythingInSelfAndDescendants ) )
 		{
 			light.BakeLightIndex = Array.IndexOf( lightmap.Lights, light );
 			if ( light is not DirectionalLight sun ) continue;
@@ -308,13 +309,29 @@ public sealed partial class BakedLightmap : ISceneCompile
 		Clear();
 
 		// The sun first, so it keeps the first channel. Then by id, not the scene's unordered index, so a light keeps its
-		// number across bakes of the same lights and bakes of different switch states can swap
-		var lights = Scene.GetAll<Light>()
-			.Where( x => x.SceneObject.IsValid() && (x is DirectionalLight || x.GameObject.IsStatic) )
+		// number across bakes of the same lights. Disabled lights are numbered too, though only the enabled ones bake, so
+		// a light has the same number in bakes of different switch states and their lightmaps can swap
+		var numbered = Scene.Components.GetAll<Light>( FindMode.EverythingInSelfAndDescendants )
+			.Where( x => x is DirectionalLight || x.GameObject.IsStatic )
 			.OrderBy( x => x is not DirectionalLight )
 			.ThenBy( x => x.Id )
 			.Take( 255 )
 			.ToArray();
+		var lights = numbered.Where( x => x.SceneObject.IsValid() ).ToArray();
+
+		// A baked light's place in the bake is not its number: the textures the lights are looked up in store numbers
+		var numbers = lights.Select( x => (uint)Array.IndexOf( numbered, x ) ).ToArray();
+		uint Numbered( uint packed )
+		{
+			uint result = 0;
+			for ( int shift = 0; shift < 32; shift += 8 )
+			{
+				var place = (packed >> shift) & 0xFF;
+				result |= (place == 0xFF ? 0xFFu : numbers[place]) << shift;
+			}
+
+			return result;
+		}
 
 		// The surfaces a ray can hit, each the colour light bounces off it with and the light it gives off: its material's,
 		// times the renderer's tint. A triangle's id is its place in them
@@ -581,6 +598,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 		// The lights in each luxel's channels. They never change from here, so their textures are made now, as the bytes they're saved as
 		Prepare( 5 );
 		indexBuffer.GetData( indices.AsSpan() );
+		for ( int i = 0; i < indices.Length; i++ ) indices[i] = Numbered( indices[i] );
 		var texels = new uint[size.x * size.y];
 		Array.Fill( texels, uint.MaxValue );
 		for ( int i = 0; i < surfaces; i++ ) texels[(placed[i].Pixel >> 16) * size.x + (placed[i].Pixel & 0xFFFF)] = indices[froms[i]];
@@ -600,7 +618,7 @@ public sealed partial class BakedLightmap : ISceneCompile
 
 		// No direction, all of it ambient and open
 		lightmap = new Lightmap( new LightmapTextures( Texture.Create( size.x, size.y, ImageFormat.RGBA8888 ).WithData<uint>( texels ).Finish(), Live( 0, 0, 0, 0 ), Live( 0, 0, 0, 0 ), Live( 128 / 255f, 128 / 255f, 1, 1 ) ),
-			lights, probeSets.Select( x => (x.Volume, x.Volume is null ? [LiveVolume( x.Size, x.Size.z )] : ProbeTextures( x.Size, x.First )) ).ToArray() );
+			numbered, probeSets.Select( x => (x.Volume, x.Volume is null ? [LiveVolume( x.Size, x.Size.z )] : ProbeTextures( x.Size, x.First )) ).ToArray() );
 
 		attributes.Set( "LiveStrengths", lightmap.Textures.Strengths );
 		attributes.Set( "LiveIrradiance", lightmap.Textures.Irradiance );
