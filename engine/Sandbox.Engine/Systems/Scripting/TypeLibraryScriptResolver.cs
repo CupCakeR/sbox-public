@@ -42,8 +42,10 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 	public void GetBaseMembers( Type type, List<MemberInfo> members )
 	{
 		var description = library.GetType( type );
-		if ( description is null && !IsIncoming( type ) )
+		if ( (description is null && !IsIncoming( type )) || !IsDerivable( type ) )
 			return;
+
+		var start = members.Count;
 
 		members.AddRange( GetGeneratedBaseMethods( type ) );
 
@@ -60,6 +62,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 			|| member is PropertyInfo property
 				&& (property.GetMethod?.IsFamily == true || property.SetMethod?.IsFamily == true)
 				&& property.GetMethod?.IsPublic != true && property.SetMethod?.IsPublic != true ) );
+		RemoveDenied( members, start );
 	}
 
 	/// <summary>
@@ -96,9 +99,9 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 		var type = names.FindExact( name ) ?? names.FindExplicitAlias( name );
 		if ( filter == ResolveFilter.AnyType && type is null && name.Contains( '.' ) )
 		{
-			type = ResolveCompatibilityType( names, name );
+			type = ResolveCompatibilityType( name );
 		}
-		return IsNetworkingAttribute( type ) || IsHardBlocked( type ) ? null : RedirectFrameworkType( type );
+		return IsNetworkingAttribute( type ) || IsHardBlocked( type ) ? null : type;
 	}
 
 	/// <summary>
@@ -107,23 +110,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 	public Type ResolveTypeFallback( string name, ResolveFilter filter = ResolveFilter.AnyType )
 	{
 		var type = ResolveCatalogType( name, filter );
-		return IsNetworkingAttribute( type ) || IsHardBlocked( type ) ? null : RedirectFrameworkType( type );
-	}
-
-	// Match the addon compiler when scripts construct a reader from a stream.
-	private static Type RedirectFrameworkType( Type type )
-	{
-		if ( type == typeof( System.IO.BinaryReader ) )
-		{
-			return typeof( SafeBinaryReader );
-		}
-
-		if ( type == typeof( System.IO.StreamReader ) )
-		{
-			return typeof( SafeStreamReader );
-		}
-
-		return type;
+		return IsNetworkingAttribute( type ) || IsHardBlocked( type ) ? null : type;
 	}
 
 	private Type ResolveCatalogType( string name, ResolveFilter filter )
@@ -164,17 +151,11 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 		}
 
 		// Compatibility names here identify ordinary CLR types. Generated attributes were resolved by exact name.
-		return filter == ResolveFilter.AnyType ? ResolveCompatibilityType( names, name ) : null;
+		return filter == ResolveFilter.AnyType ? ResolveCompatibilityType( name ) : null;
 	}
 
-	private static Type ResolveCompatibilityType( TypeNameIndex names, string name )
+	private static Type ResolveCompatibilityType( string name )
 	{
-		// Match the addon compiler's redirect only while the safe wrapper is registered.
-		if ( name is "StringBuilder" or "System.Text.StringBuilder" && names.FindExact( typeof( SafeStringBuilder ).FullName ) == typeof( SafeStringBuilder ) )
-		{
-			return typeof( SafeStringBuilder );
-		}
-
 		// Callback, async and catch declarations need these types, but their members and constructors
 		// still require catalog approval. In particular, naming Exception must not expose TargetSite.
 		return name switch
@@ -215,7 +196,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 	/// <inheritdoc />
 	public IEnumerable<Breen.EditorType> GetTypes() => library.GetTypes()
 		.Select( type => type.ToBreenEditorType() )
-		.Concat( ScriptFrameworkApi.Types.Select( type => new Breen.EditorType( type.Name, RedirectFrameworkType( type ) ) ) )
+		.Concat( ScriptFrameworkApi.Types.Select( type => new Breen.EditorType( type.Name, type ) ) )
 		.DistinctBy( entry => entry.Type )
 		.OrderBy( entry => entry.Name, StringComparer.Ordinal );
 
@@ -227,6 +208,7 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 	/// </summary>
 	public void GetMembers( Type type, List<MemberInfo> members )
 	{
+		var start = members.Count;
 		GetGeneratedMembers( type, members );
 		ScriptFrameworkApi.AddMembers( type, members );
 
@@ -308,6 +290,17 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 		if ( !type.IsByRefLike && (IsIncoming( type ) || library.GetType( type ) is not null) )
 		{
 			members.AddRange( type.GetConstructors().Where( IsExposedConstructor ) );
+		}
+
+		RemoveDenied( members, start );
+	}
+
+	private static void RemoveDenied( List<MemberInfo> members, int start )
+	{
+		for ( var i = members.Count - 1; i >= start; i-- )
+		{
+			if ( IsDenied( members[i] ) )
+				members.RemoveAt( i );
 		}
 	}
 
@@ -463,4 +456,17 @@ internal sealed partial class TypeLibraryScriptResolver( TypeLibrary library ) :
 
 	// A catalog type carrying a hard-blocked name must not reach a script, whichever assembly declared it
 	internal static bool IsHardBlocked( Type type ) => type?.FullName is { } name && AccessRules.Instance.IsBlocked( name );
+
+	// Compiled game code can't use these, so neither can a script, whichever catalog approved them
+	internal static bool IsDenied( MemberInfo member ) => member.DeclaringType?.Assembly.IsDynamic == false && AccessRules.Instance.IsDenied( member );
+
+	// The base classes compiled game code may have. Breen has no per-slot override approval, so a class with
+	// a slot compiled code may not override, in a signature a script can declare, isn't derivable at all.
+	// No converter either: the serializer hands a converter the writer it reuses for the thread, and the runtime only
+	// withholds it from converters from a sandboxed context, which script classes aren't in
+	internal static bool IsDerivable( Type type ) => AccessRules.IsDerivable( type )
+		&& !typeof( System.Text.Json.Serialization.JsonConverter ).IsAssignableFrom( type ) && !type
+		.GetMethods( BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance )
+		.Any( method => method.IsVirtual && !method.IsFinal && (method.IsPublic || method.IsFamily || method.IsFamilyOrAssembly)
+			&& ScriptSafety.IsScriptSafe( method ) && AccessRules.IsNoOverride( method ) );
 }

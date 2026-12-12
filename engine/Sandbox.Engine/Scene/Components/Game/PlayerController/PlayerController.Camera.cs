@@ -44,6 +44,7 @@ public sealed partial class PlayerController : ICameraModifier
 	[Property, Feature( "Camera" ), Title( "Collision Ignore" )] public TagSet CameraCollisionIgnore { get; set; } = [];
 
 	float _cameraDistance = 100;
+	float _viewerCameraDistance = 100;
 	float _eyez;
 	float _lastCameraDuckFraction;
 
@@ -60,6 +61,15 @@ public sealed partial class PlayerController : ICameraModifier
 	}
 
 	int ICameraModifier.CameraOrder => 0;
+
+	void ICameraModifier.PostCameraSetup( CameraComponent camera, in CameraView view )
+	{
+		if ( !UseCameraControls || IsProxy || Scene.Camera != camera ) return;
+
+		// Vehicles and other modifiers can replace the controller's boom position. Body
+		// visibility must follow that final view, not the collision result for the old boom.
+		_viewerCameraDistance = Vector3.DistanceBetween( view.Position, EyeTransform.Position );
+	}
 
 	/// <summary>
 	/// Stage one of the camera pipeline - writes the player's eye view (and the third person boom)
@@ -91,12 +101,13 @@ public sealed partial class PlayerController : ICameraModifier
 
 		if ( ThirdPerson )
 		{
-			var cameraDelta = rot.Forward * -CameraOffset.x + rot.Up * CameraOffset.z + rot.Right * CameraOffset.y;
+			var scale = MathF.Abs( WorldTransform.UniformScale );
+			var cameraDelta = (rot.Forward * -CameraOffset.x + rot.Up * CameraOffset.z + rot.Right * CameraOffset.y) * scale;
 
 			// clip the camera
 			var tr = Scene.Trace.FromTo( eyePosition, eyePosition + cameraDelta )
 							.IgnoreGameObjectHierarchy( GameObject.Root )
-							.Radius( 8 )
+							.Radius( 8 * scale )
 							.WithoutTags( CameraCollisionIgnore )
 							.Run();
 

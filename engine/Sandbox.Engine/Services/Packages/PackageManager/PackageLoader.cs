@@ -147,10 +147,9 @@ internal sealed partial class PackageLoader : IDisposable
 			}
 		}
 
-		// Package order alone can load an assembly before one it references: a library whose code references its game
-		// (compiler AssemblyReferences) sorts ahead of that game, because the game depends on its libraries. Loaded
-		// first, it resolves the game by name to the previous version and keeps those stale types. Ordering the whole
-		// batch by assembly references fixes that; package order is kept wherever assemblies don't depend on each other.
+		// Package order alone can load an assembly before one it references. Loaded first, it resolves that assembly by
+		// name to the previous version and keeps those stale types. Ordering the whole batch by assembly references
+		// fixes that; package order is kept wherever assemblies don't depend on each other.
 		var batch = new List<(PackageManager.ActivePackage ap, string filename)>();
 		var orderer = new AssemblyOrderer();
 
@@ -365,6 +364,10 @@ internal sealed partial class PackageLoader : IDisposable
 			var fw = ap.AssemblyFileSystem.Watch( "*.dll" );
 			fw.OnChangedFile += dllName =>
 			{
+				// Outside the editor, a DLL that appears while a game runs was written by nothing we trust
+				if ( !Application.IsEditor && Game.InGame )
+					return;
+
 				changedPackageDlls.Add( (ap, dllName) );
 			};
 			dllWatchers.Add( fw );
@@ -420,7 +423,7 @@ internal sealed partial class PackageLoader : IDisposable
 		ArgumentNullException.ThrowIfNull( package );
 
 		// An assembly runs its static constructors as soon as it's added, so everything it references has to be
-		// loaded first. The filesystem lists them alphabetically, which can put a game ahead of its libraries.
+		// loaded first. The filesystem lists them alphabetically, which needn't be that order.
 		var ordered = new AssemblyOrderer();
 
 		foreach ( var assemblyName in package.AssemblyFileSystem.FindFile( "", "*.dll", true ) )
@@ -454,10 +457,13 @@ internal sealed partial class PackageLoader : IDisposable
 
 		if ( dllBytes is not null )
 		{
+			// The runtime treats code from a sandboxed context as untrusted: everything but the local assemblies built without the access check
+			var sandboxed = !PackageManager.ActivePackages.Any( x => x.Package == package && PackageManager.ActivePackage.IsUncheckedLocalAssembly( x, assemblyName ) );
+
 			PackageManager.AssemblyResolver.AddAssembly( dllBytes, assemblyName );
 			using ( ProfileScope.Open( "Package.LoadAssemblyImage" ) )
 			{
-				loaded.Assembly = LoadContext.LoadWithEmbeds( dllBytes, false );
+				loaded.Assembly = LoadContext.LoadWithEmbeds( dllBytes, false, sandboxed );
 			}
 			PackageManager.AssemblyResolver.TrackLoadedImage( loaded.Assembly, dllBytes );
 			loaded.Version = loaded.Assembly?.GetName().Version;
@@ -566,6 +572,7 @@ internal sealed partial class PackageLoader : IDisposable
 		if ( incoming is null || outgoing is null ) return false;
 		if ( !FastHotloadEnabled ) return false;
 		if ( HasOldReferencedAssemblyUnloaded( incoming?.Assembly, outgoing?.Assembly ) ) return false;
+		if ( !SameTrust( incoming.Assembly, outgoing.Assembly ) ) return false;
 
 		var sw = Stopwatch.StartNew();
 
@@ -590,6 +597,16 @@ internal sealed partial class PackageLoader : IDisposable
 		outgoing.Version = incoming.Assembly.GetName().Version;
 		return true;
 	}
+
+	/// <summary>
+	/// Whether both assemblies' contexts are sandboxed, or neither is. Fast hotload runs the incoming code as the outgoing
+	/// assembly's, so it would run checked code as trusted, or the other way round, when a local project's access check was
+	/// turned on or off between two compiles: those reload in full.
+	/// </summary>
+	internal static bool SameTrust( Assembly incoming, Assembly outgoing ) => IsSandboxed( incoming ) == IsSandboxed( outgoing );
+
+	static bool IsSandboxed( Assembly assembly ) => assembly is not null
+		&& System.Runtime.Loader.AssemblyLoadContext.GetLoadContext( assembly ) is { } context && SandboxedLoadContext.Is( context );
 
 	/// <summary>
 	/// Return true if, between <paramref name="incoming"/> and <paramref name="outgoing"/>,

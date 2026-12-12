@@ -66,13 +66,6 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 		//
 		GlobalContext.Current.FileMount = new AggregateFileSystem();
 		{
-			if ( Application.IsEditor )
-			{
-				// If we're in the editor, also mount the cloud folder, which is where we 
-				// download resources and assets from sbox.game to.
-				FileSystem.Mounted.Mount( EngineFileSystem.LibraryContent );
-			}
-
 			FileSystem.Mounted.CreateAndMount( EngineFileSystem.Root, "/core/" );
 
 			if ( !Application.IsStandalone )
@@ -323,7 +316,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			// Start collecting what the last game left, in the background: a blocking collection of the whole heap freezes
 			// every managed thread, the audio mixer included, for a third of a second. It returns at once, so the last
 			// game's finalizers run during the next load and the native releases they queue run between its frames.
-			GC.Collect( GC.MaxGeneration, GCCollectionMode.Forced, blocking: false );
+			_ = ManagedHeap.CollectFullAsync();
 		}
 	}
 
@@ -834,6 +827,8 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 				await Task.Yield();
 			}
 
+			await Mounting.Directory.IndexMounts( ( done, total ) => LoadingScreen.Title = $"Indexing Mounts ({done}/{total})", ct );
+
 			if ( !await newInstance.LoadAsync( AssemblyEnroller, ct ) )
 			{
 				if ( ct.IsCancellationRequested )
@@ -887,22 +882,13 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 			//
 			if ( flags.Contains( GameLoadingFlags.Host ) )
 			{
-				if ( GlobalContext.Current.ExistingScripting is { } scripting )
-				{
-					Api.Activity.LoadStage( "scripts" );
-					await scripting.PrepareStartupMethodsAsync( ct );
-					ct.ThrowIfCancellationRequested();
-				}
 				Api.Activity.LoadStage( "scene" );
 
-				// The scene loads synchronously, so the title shown until it returns is whatever the last frame drew
-				LoadingScreen.Title = "Loading Scene";
-				await Task.Yield();
-				ct.ThrowIfCancellationRequested();
+				if ( !Application.IsEditor ) Game.IsPlaying = true;
 
-				if ( !gameInstance.OpenStartupScene() )
+				if ( !await gameInstance.LoadSceneAsync( ct ) )
 				{
-					throw new Exception( "Failed to load startup scene" );
+					throw new Exception( Game.ActiveScene?.LoadingFailure ?? "Failed to load startup scene" );
 				}
 			}
 
@@ -978,7 +964,7 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 
 		Game.IsPlaying = true;
 
-		if ( !gameInstance.OpenStartupScene() )
+		if ( !gameInstance.LoadScene() )
 		{
 			Log.Warning( "There was a problem opening the StartupScene" );
 			Game.ActiveScene?.Destroy();
@@ -1043,6 +1029,23 @@ internal partial class GameInstanceDll : Engine.IGameInstanceDll
 	object IGameInstanceDll.GetSceneListenerMetrics()
 	{
 		return Game.ActiveScene.GetListenerMetrics();
+	}
+
+	[ConCmd( "map", ConVarFlags.Protected | ConVarFlags.Admin, Help = "Load a map or scene, by path or Workshop ID" )]
+	public static async Task LoadMap( string target )
+	{
+		if ( !Game.IsPlaying || IGameInstance.Current is null )
+		{
+			Log.Info( "Cannot change map while the game is not playing!" );
+			return;
+		}
+
+		var options = new SceneLoadOptions();
+		var valid = ulong.TryParse( target, out var id ) ? options.SetScene( id ) : options.SetScene( target );
+		if ( !valid ) return;
+
+		using var scope = GlobalContext.GameScope();
+		await Game.ChangeSceneAsync( options );
 	}
 
 	[ConCmd( "game", ConVarFlags.Protected, Help = "Play a game" )]

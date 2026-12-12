@@ -82,7 +82,7 @@ public sealed partial class PlayerController : Component
 			return;
 		}
 
-		if ( GetDistanceFromGameObject( pressedTarget.GameObject, EyePosition ) > ReachLength )
+		if ( GetDistanceFromGameObject( pressedTarget.GameObject, EyePosition ) > ScaledReachLength )
 		{
 			keepPressing = false;
 		}
@@ -92,6 +92,11 @@ public sealed partial class PlayerController : Component
 			StopPressing();
 		}
 	}
+
+	/// <summary>
+	/// <see cref="ReachLength"/> scaled with the player.
+	/// </summary>
+	float ScaledReachLength => ReachLength * MathF.Abs( WorldTransform.UniformScale );
 
 	float GetDistanceFromGameObject( GameObject obj, Vector3 point )
 	{
@@ -227,11 +232,13 @@ public sealed partial class PlayerController : Component
 		// when looking through holes we'll be able to use stuff, but also
 		// when trying to use smaller things it won't be so fiddly. This is
 		// what we did in Rust and it worked great.
+		var forward = Mode is null ? EyeAngles.Forward : EyeTransform.Forward;
+
 		for ( float f = 0.0f; f <= 4.0f; f += 2.0f )
 		{
 			var hits = _lookHits;
 			Scene.RunTraceAll( Scene.Trace
-							.Ray( EyePosition, EyePosition + EyeAngles.Forward * (ReachLength - f) )
+							.Ray( EyePosition, EyePosition + forward * (ScaledReachLength - f) )
 							.IgnoreGameObjectHierarchy( GameObject )
 							.Radius( f )
 							.HitTriggers(), hits );

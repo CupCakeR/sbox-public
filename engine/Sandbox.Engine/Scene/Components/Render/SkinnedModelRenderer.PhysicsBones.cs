@@ -63,7 +63,7 @@ partial class SkinnedModelRenderer
 			// worker that owns them, and keep the native pool available for larger rigs.
 			const int smallRigLimit = 32;
 			var useThreadPool = physics.Parts.Count > smallRigLimit || physics.Joints.Count > smallRigLimit;
-			_physicsWorld = new PhysicsWorld( new PhysicsWorld3d( useThreadPool ) )
+			_physicsWorld = new PhysicsWorld( new PhysicsWorld3d( useThreadPool ) { AnyThread = true } )
 			{
 				SleepingEnabled = true,
 				SimulationMode = PhysicsSimulationMode.Discrete,
@@ -337,6 +337,22 @@ partial class SkinnedModelRenderer
 
 				var localFrame1 = jointDesc.Frame1;
 				var localFrame2 = jointDesc.Frame2;
+
+				if ( jointDesc.Type == PhysicsGroupDescription.JointType.Fixed && jointDesc.LinearFrequency == 0 && jointDesc.AngularFrequency == 0 )
+				{
+					// Shorten the lighter body's lever arm to reduce correction torque.
+					var a = body1.PhysicsBody;
+					var b = body2.PhysicsBody;
+					var mass = a.Mass + b.Mass;
+					var center = a.BodyType != PhysicsBodyType.Dynamic ? b.MassCenter
+						: b.BodyType != PhysicsBodyType.Dynamic ? a.MassCenter
+						: mass > 0 ? (a.MassCenter * b.Mass + b.MassCenter * a.Mass) / mass
+						: (a.MassCenter + b.MassCenter) * 0.5f;
+					// Shift both frames in joint space to preserve the target pose, even out of alignment.
+					var offset = a.Transform.ToWorld( localFrame1 ).PointToLocal( center );
+					localFrame1.Position = localFrame1.PointToWorld( offset );
+					localFrame2.Position = localFrame2.PointToWorld( offset );
+				}
 
 				var point1 = new PhysicsPoint( body1.PhysicsBody, localFrame1.Position, localFrame1.Rotation );
 				var point2 = new PhysicsPoint( body2.PhysicsBody, localFrame2.Position, localFrame2.Rotation );
